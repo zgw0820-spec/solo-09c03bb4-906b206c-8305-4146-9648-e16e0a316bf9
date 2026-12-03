@@ -7,7 +7,9 @@
 
 覆盖：健康检查/页面资源、样例台账与核算数字、关键端口退回、超预算退回、
 成功断电→可拆提示→重复执行 409、故障注入→全量回滚→恢复后重试成功、
-回滚期间并发执行 409、重置恢复。
+回滚期间并发执行 409、重置恢复；以及断电后网线测试（TDR 仿真）：
+带电端口拒绝、四口互斥、四对正常报告、开路/短路 RTT 与 d=v×RTT/2 距离、
+提前停测中止、测线中重置（其他口立即复电、受测口等作业结束）、复电后最近一笔可查。
 """
 from __future__ import annotations
 
@@ -68,6 +70,20 @@ def wait_phase(wanted: set[str], timeout: float = 20.0, interval: float = 0.1):
             return state
         time.sleep(interval)
     raise AssertionError(f"等待阶段 {wanted} 超时，最后阶段={last}")
+
+
+def wait_cable(wanted: set[str], timeout: float = 20.0, interval: float = 0.05):
+    deadline = time.time() + timeout
+    last = None
+    state = None
+    while time.time() < deadline:
+        _, state, _ = req("GET", "/api/state")
+        cable = state.get("cable") if isinstance(state, dict) else None
+        last = cable.get("status") if cable else None
+        if last in wanted:
+            return state
+        time.sleep(interval)
+    raise AssertionError(f"等待测线状态 {wanted} 超时，最后状态={last}")
 
 
 def reset() -> None:
@@ -205,6 +221,125 @@ def main() -> int:
     check("指令被拒型失败同样触发回滚恢复",
           "拒绝" in state["run"]["failures"][0]["detail"]
           and all(p["status"] == "powered" for p in state["ports"]))
+
+    # ============================================================ 网线测试（TDR 仿真）
+    VELOCITY = 1.95e8
+
+    # 10. 带电端口禁止测线
+    reset()
+    status, busy, _ = req("POST", "/api/cable/test",
+                          {"port_id": "Gi1/0/3", "readback_delay": 0.02, "scenario": "normal"})
+    check("带电端口测线被 409 退回", status == 409 and busy["detail"]["code"] == "CABLE_PORT_NOT_OFF",
+          f"status={status}")
+    status, unk, _ = req("POST", "/api/cable/test", {"port_id": "Gi9/0/99"})
+    check("未知端口测线返回 400", status == 400 and unk["detail"]["code"] == "CABLE_PORT_UNKNOWN")
+
+    # 断两个端口，准备互斥/重置语义验证
+    payload_two = {"budget_w": 75, "port_ids": ["Gi1/0/3", "Gi1/0/4"],
+                   "delay_min": 0.02, "delay_max": 0.05, "restore_delay": 0.02}
+    req("POST", "/api/execute", payload_two)
+    state = wait_phase({"ready_remove"})
+    check("两断电口就绪可测线",
+          {p["id"]: p["status"] for p in state["ports"] if p["id"] in ("Gi1/0/3", "Gi1/0/4")}
+          == {"Gi1/0/3": "off", "Gi1/0/4": "off"})
+
+    # 11. 全机同一时间只测一个端口
+    status, _, _ = req("POST", "/api/cable/test",
+                       {"port_id": "Gi1/0/3", "readback_delay": 0.4, "scenario": "normal"})
+    check("第一笔测线已启动", status == 200, f"status={status}")
+    status, busy, _ = req("POST", "/api/cable/test",
+                          {"port_id": "Gi1/0/4", "readback_delay": 0.02})
+    check("测线进行中第二个端口请求被 409 锁定",
+          status == 409 and busy["detail"]["code"] == "CABLE_BUSY", f"status={status}")
+
+    # 12. 测线中重置：其他端口立即复电、受测口等作业结束才复电
+    time.sleep(0.12)
+    status, reset_state, _ = req("POST", "/api/reset", {})
+    check("测线中重置进入 resetting", status == 200 and reset_state["phase"] == "resetting")
+    p3 = next(p for p in reset_state["ports"] if p["id"] == "Gi1/0/3")
+    p4 = next(p for p in reset_state["ports"] if p["id"] == "Gi1/0/4")
+    check("重置后其他端口立即复电、受测口保持断电（testing）",
+          p3["status"] == "testing" and p4["status"] == "powered",
+          f"p3={p3['status']} p4={p4['status']}")
+    status, busy, _ = req("POST", "/api/cable/test",
+                          {"port_id": "Gi1/0/4", "readback_delay": 0.02})
+    check("重置期间新测线请求退回", status == 409
+          and busy["detail"]["code"] == "CABLE_RESET_PENDING")
+    state = wait_phase({"idle"}, timeout=15)
+    check("测线作业结束后受测口自动复电、全部 powered",
+          all(p["status"] == "powered" for p in state["ports"])
+          and abs(state["totals"]["active_load_w"] - 82.25) < 0.01)
+    latest = req("GET", "/api/cable/latest")[1]["cable"]
+    check("复电后最近一笔测线仍可查询", latest is not None and latest["port_id"] == "Gi1/0/3")
+
+    # 13. 提前停测 -> 中止（不出报告，受测口保持断电，可重新测）
+    reset()
+    req("POST", "/api/execute", payload_two)
+    wait_phase({"ready_remove"})
+    req("POST", "/api/cable/test",
+        {"port_id": "Gi1/0/3", "readback_delay": 0.5, "scenario": "normal"})
+    time.sleep(0.2)
+    status, stop_resp, _ = req("POST", "/api/cable/stop", {})
+    check("停测请求被接受", status == 200 and stop_resp["abort_requested"] is True)
+    state = wait_cable({"aborted"}, timeout=10)
+    cable = state["cable"]
+    finished_pairs = [p for p in cable["pairs"] if p["state"] in ("normal", "open", "short")]
+    check("提前停测标记中止且不出报告",
+          cable["status"] == "aborted" and cable["report"] is None
+          and len(finished_pairs) < 4 and cable["abort_reason"])
+    p3 = next(p for p in state["ports"] if p["id"] == "Gi1/0/3")
+    check("中止后受测口保持断电", p3["status"] == "off")
+    status, _, _ = req("POST", "/api/cable/stop", {})
+    check("无进行中测线时停测返回 409", status == 409)
+
+    # 14. 重新测线：四对全部正常的完整报告
+    status, _, _ = req("POST", "/api/cable/test",
+                       {"port_id": "Gi1/0/3", "readback_delay": 0.02, "scenario": "normal"})
+    check("中止后可重新发起测线", status == 200)
+    state = wait_cable({"completed"})
+    cable = state["cable"]
+    check("四对线全部测完且均为正常",
+          len(cable["pairs"]) == 4 and all(p["state"] == "normal" for p in cable["pairs"]))
+    length = next(p["cable_length_m"] for p in state["ports"] if p["id"] == "Gi1/0/3")
+    expect_rtt = 2.0 * length / VELOCITY * 1e6
+    check("正常线对 RTT=2L/v 且距离列留空",
+          all(abs(p["rtt_us"] - expect_rtt) < expect_rtt * 0.02 and p["distance_m"] is None
+              for p in cable["pairs"]),
+          f"expect_rtt={expect_rtt:.4f}")
+    check("报告含 normal_count=4 且无故障",
+          cable["report"]["normal_count"] == 4 and cable["report"]["faults"] == [])
+
+    # 15. 开路 / 短路故障定位：d = v × RTT / 2
+    for scenario, zh in (("open", "开路"), ("short", "短路")):
+        req("POST", "/api/reset", {})
+        req("POST", "/api/execute", payload_two)
+        wait_phase({"ready_remove"})
+        req("POST", "/api/cable/test", {
+            "port_id": "Gi1/0/4", "readback_delay": 0.02, "scenario": scenario,
+            "fault_pair": "2", "fault_distance_m": 18.0,
+        })
+        state = wait_cable({"completed"})
+        fault = next(p for p in state["cable"]["pairs"] if p["pair"] == "2")
+        check(f"{zh}故障：状态/RTT/距离公式一致（18m）",
+              fault["state"] == scenario and abs(fault["distance_m"] - 18.0) < 0.05
+              and abs(fault["rtt_us"] - 2.0 * 18.0 / VELOCITY * 1e6) < 0.01
+              and zh in state["cable"]["report"]["summary"],
+              f"rtt={fault['rtt_us']} dist={fault['distance_m']}")
+
+    # 16. 故障距离不得超过线缆长度
+    req("POST", "/api/reset", {})
+    req("POST", "/api/execute", payload_two)
+    wait_phase({"ready_remove"})
+    req("POST", "/api/cable/test", {
+        "port_id": "Gi1/0/3", "readback_delay": 0.02, "scenario": "open",
+        "fault_pair": "1", "fault_distance_m": 999.0,
+    })
+    state = wait_cable({"completed"})
+    fault_dist = state["cable"]["report"]["faults"][0]["distance_m"]
+    check("超线长故障距离被截断到线缆长度 38.5m", abs(fault_dist - 38.5) < 0.05, str(fault_dist))
+    # 页面与静态资源包含测线元素
+    _, _, html = req("GET", "/")
+    check("首页含网线测试卡片与传播速度文案", "网线测试" in html and "TDR" in html)
 
     reset()
     print(f"\n== 自测结果：{PASS} 通过 / {FAIL} 失败 ==")

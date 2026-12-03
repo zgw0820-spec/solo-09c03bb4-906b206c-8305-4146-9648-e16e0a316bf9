@@ -13,6 +13,15 @@ const STATUS_META = {
   off:       { label: '已确认断电',        cls: 'st-off' },
   error:     { label: '断电失败·仍供电',   cls: 'st-error' },
   restoring: { label: '恢复供电中',        cls: 'st-restoring' },
+  testing:   { label: '测线中·保持断电',   cls: 'st-testing' },
+};
+
+const PAIR_STATE_META = {
+  pending:   { label: '待测量', cls: 'pa-pending' },
+  measuring: { label: '测量中', cls: 'pa-measuring' },
+  normal:    { label: '正常',   cls: 'pa-normal' },
+  open:      { label: '开路',   cls: 'pa-open' },
+  short:     { label: '短路',   cls: 'pa-short' },
 };
 
 const PHASE_META = {
@@ -21,6 +30,7 @@ const PHASE_META = {
   ready_remove:  { badge: ['可以拆卸电源',   'badge-ok'],    icon: '✅', title: '所选端口全部确认断电 —— 可以拆卸 PSU1' },
   rolling_back:  { badge: ['失败回滚中',     'badge-err'],   icon: '⚠️', title: '断电失败，正在整体回滚恢复…' },
   restored:      { badge: ['已恢复 · 可重试', 'badge-warn'], icon: '↩️', title: '回滚完成，全部端口已恢复供电' },
+  resetting:     { badge: ['测线中·重置待复电', 'badge-run'], icon: '🔌', title: '测线作业结束后受测端口才复电' },
 };
 
 const SCENARIOS = {
@@ -259,8 +269,14 @@ function renderBanner(s) {
   } else if (s.phase === 'ready_remove' && run) {
     text = `所选 ${run.port_ids.length} 个端口（${escapeHtml(run.port_ids.join('、'))}）均已确认断电，
       断电负载 ${fmtW(s.totals.off_load_w)}W，当前实际在供 ${fmtW(s.totals.active_load_w)}W ≤ 预算 ${fmtW(run.budget_w)}W。
-      <b style="color:#0f6b3a">现在可以拆卸故障电源 PSU1</b>；更换完成后重置演练即可开始下一轮。`;
+      <b style="color:#0f6b3a">现在可以拆卸故障电源 PSU1</b>。可在下方“网线测试”卡片挑一个已确认断电的端口测网线；更换完成后重置演练即可开始下一轮。`;
     actions = '<button type="button" class="btn btn-success banner-btn" data-action="reset">已完成换电 · 重置演练</button>';
+  } else if (s.phase === 'resetting' && s.cable) {
+    const c = s.cable;
+    const done = c.pairs.filter((p) => ['normal', 'open', 'short'].includes(p.state)).length;
+    text = `测线进行中已收到重置：除受测端口 <b>${escapeHtml(c.port_id)}</b> 外的其他端口均已复电；
+      受测端口须等测线作业结束才复电（当前进度 ${done}/4 对）。重置期间新的测线请求会被服务端退回。`;
+    actions = '<button type="button" class="btn btn-mini btn-danger banner-btn" data-action="cable-stop">提前停测（中止）</button>';
   } else if (s.phase === 'rolling_back' && run) {
     const fail = run.failures.map((f) => `${f.port_id}（${f.detail}）`).join('；');
     text = `<b>失败端口：</b>${escapeHtml(fail || '未知')}<br>
@@ -352,6 +368,7 @@ function renderState(s) {
 
   renderBanner(s);
   renderLog(s.logs);
+  renderCable(s);
   localCalc();
 
   const busy = s.phase === 'executing' || s.phase === 'rolling_back';
@@ -515,7 +532,188 @@ $('#phaseBanner').addEventListener('click', (e) => {
   if (!btn) return;
   if (btn.dataset.action === 'reset') doReset();
   if (btn.dataset.action === 'retry') doValidate({ autoExecute: true });
+  if (btn.dataset.action === 'cable-stop') doCableStop();
 });
+
+/* ============================================================
+ * 网线测试（TDR 仿真）前端
+ * ============================================================ */
+
+function cableForm() {
+  const distRaw = $('#cableFaultDist').value;
+  const dist = distRaw === '' ? null : (parseFloat(distRaw) || 0);
+  return {
+    port_id: $('#cablePort').value || null,
+    readback_delay: parseFloat($('#cableDelay').value) || 0,
+    scenario: $('#cableScenario').value,
+    fault_pair: $('#cableFaultPair').value || null,
+    fault_distance_m: dist,
+  };
+}
+
+function renderCableError(err) {
+  const box = $('#cableVerdict');
+  let html;
+  if (err.status === 409 || err.status === 400) {
+    html = `<div class="verdict-box verdict-warn"><h4>⏳ 测线请求被退回</h4>
+      <p>${escapeHtml(err.data?.detail?.message || '当前条件不允许测线')}</p>
+      <small>错误码：${escapeHtml(err.data?.detail?.code || `HTTP ${err.status}`)}</small></div>`;
+  } else if (err.status) {
+    html = `<div class="verdict-box verdict-err"><h4>❌ 请求失败（HTTP ${err.status}）</h4>
+      <p>${escapeHtml(String(err.data?.detail?.message || err.message || '未知错误'))}</p></div>`;
+  } else {
+    html = `<div class="verdict-box verdict-err"><h4>❌ 无法连接后端服务</h4></div>`;
+  }
+  box.innerHTML = html;
+}
+
+function renderCable(s) {
+  const cable = s.cable;
+  const last = s.last_cable;
+  const offPorts = s.ports.filter((p) => p.status === 'off');
+  const running = cable && cable.status === 'running';
+  const resetPending = running && cable.reset_pending;
+
+  // 受测端口下拉：只允许挑已确认断电（off）的端口；测线中保留当前受测口。
+  const select = $('#cablePort');
+  const prev = select.value;
+  const opts = [];
+  if (running) {
+    opts.push(`<option value="${escapeHtml(cable.port_id)}">${escapeHtml(cable.port_id)} · ${escapeHtml(cable.port_name)}（测线中）</option>`);
+  } else if (offPorts.length) {
+    opts.push('<option value="">— 请选择已确认断电的端口 —</option>');
+    for (const p of offPorts) {
+      opts.push(`<option value="${escapeHtml(p.id)}">${escapeHtml(p.id)} · ${escapeHtml(p.name)}（线缆 ${fmtW(p.cable_length_m)}m）</option>`);
+    }
+  } else {
+    opts.push('<option value="">暂无已确认断电的端口</option>');
+  }
+  select.innerHTML = opts.join('');
+  if (prev && [...select.options].some((o) => o.value === prev)) select.value = prev;
+
+  // 控件可用性
+  $('#cableStartBtn').disabled = !!running || offPorts.length === 0 || !select.value || resetPending;
+  $('#cableStopBtn').disabled = !running;
+  ['#cablePort', '#cableDelay', '#cableScenario', '#cableFaultPair', '#cableFaultDist'].forEach((sel) => {
+    $(sel).disabled = !!running;
+  });
+
+  // 判定/提示条
+  const verdict = $('#cableVerdict');
+  if (!running) {
+    if (s.phase === 'ready_remove' && offPorts.length) {
+      verdict.innerHTML = `<div class="verdict-box verdict-ok" style="padding:10px 14px">
+        <h4 style="margin:0">🔌 可发起测线：当前有 ${offPorts.length} 个已确认断电端口，全机同一时间只测一个。</h4></div>`;
+    } else if (resetPending) {
+      verdict.innerHTML = '';
+    } else {
+      verdict.innerHTML = '';
+    }
+  } else {
+    verdict.innerHTML = `<div class="verdict-box verdict-warn" style="padding:10px 14px">
+      <h4 style="margin:0"><span class="spinner"></span>测线进行中：${escapeHtml(cable.port_id)}（${escapeHtml(cable.port_name)}）
+      ${resetPending ? '· 重置待复电（作业结束即复电）' : ''}</h4></div>`;
+  }
+
+  // 四对线实时进度
+  const prog = $('#cableProgress');
+  if (cable) {
+    const done = cable.pairs.filter((p) => ['normal', 'open', 'short'].includes(p.state)).length;
+    prog.innerHTML = `
+      <div class="cable-head">测线 ${escapeHtml(cable.test_id)} · ${escapeHtml(cable.port_id)} ·
+        状态：<b>${cable.status === 'running' ? (resetPending ? '测线中（重置待复电）' : '测线中') : cable.status === 'completed' ? '已完成' : '已中止'}</b>
+        · 进度 ${done}/4 · 传播速度 v=${Number(cable.velocity_mps).toExponential(2)} m/s</div>
+      <div class="pair-grid">
+        ${cable.pairs.map((p) => {
+          const meta = PAIR_STATE_META[p.state] || PAIR_STATE_META.pending;
+          return `<div class="pair-card ${meta.cls}">
+            <div class="pair-id">第 ${escapeHtml(p.pair)} 对 <small>${escapeHtml(p.pins)}</small></div>
+            <div class="pair-state">${meta.label}</div>
+            <div class="pair-rtt">${p.rtt_us != null ? `RTT ${fmtW(p.rtt_us)} μs` : '—'}</div>
+            <div class="pair-dist">${p.distance_m != null ? `故障 ${fmtW(p.distance_m)} m` : (p.state === 'normal' ? '无故障' : '—')}</div>
+          </div>`;
+        }).join('')}
+      </div>`;
+  } else {
+    prog.innerHTML = '';
+  }
+
+  // 完成报告 / 中止
+  const report = $('#cableReport');
+  if (cable && cable.status === 'completed' && cable.report) {
+    const r = cable.report;
+    report.innerHTML = `<div class="report-box report-ok">
+      <h4>📋 测线报告（四对已在同一次连续断电中测完）</h4>
+      <p class="r-summary">${escapeHtml(r.summary)}</p>
+      <div class="r-tags">
+        <span class="r-tag tag-normal">正常 ${r.normal_count}</span>
+        <span class="r-tag tag-open">开路 ${r.open_count}</span>
+        <span class="r-tag tag-short">短路 ${r.short_count}</span>
+      </div>
+      <table class="r-table"><thead><tr><th>线对</th><th>引脚</th><th>状态</th><th>回波 RTT (μs)</th><th>故障距离 (m)</th></tr></thead>
+      <tbody>${r.pairs.map((p) => `<tr>
+        <td>第 ${escapeHtml(p.pair)} 对</td><td>${escapeHtml(p.pins)}</td>
+        <td><b class="${PAIR_STATE_META[p.state].cls}">${PAIR_STATE_META[p.state].label}</b></td>
+        <td>${p.rtt_us != null ? fmtW(p.rtt_us) : '—'}</td>
+        <td>${p.distance_m != null ? fmtW(p.distance_m) : '—'}</td></tr>`).join('')}
+      </tbody></table>
+      <p class="hint">距离公式 d = v × RTT / 2；v=${Number(r.velocity_mps).toExponential(2)} m/s，线缆标称长度 ${fmtW(r.cable_length_m)}m。</p>
+    </div>`;
+  } else if (cable && cable.status === 'aborted') {
+    const done = cable.pairs.filter((p) => ['normal', 'open', 'short'].includes(p.state)).length;
+    report.innerHTML = `<div class="report-box report-aborted">
+      <h4>⛔ 测线已中止（提前停测）</h4>
+      <p class="r-summary">${escapeHtml(cable.abort_reason || '四对线未测完，不出具报告。')} 已完成 ${done}/4 对；
+        受测端口 ${escapeHtml(cable.port_id)} 保持断电，可重新发起测线或重置演练复电。</p>
+    </div>`;
+  } else {
+    report.innerHTML = '';
+  }
+
+  // 最近一笔测线（复电/重置后仍可查；当前正在展示同一笔时不重复）
+  const latest = $('#cableLatest');
+  if (last && (!cable || last.test_id !== cable.test_id)) {
+    latest.innerHTML = `<details class="latest-box" open>
+      <summary>最近一笔测线：${escapeHtml(last.port_id)} ·
+        ${last.status === 'completed' ? '已完成报告' : '中止状态'}（${escapeHtml(last.test_id)}）</summary>
+      <p class="hint">${escapeHtml(last.status === 'completed' ? (last.report?.summary || '测线已完成') : (last.abort_reason || '已中止'))}</p>
+    </details>`;
+  } else {
+    latest.innerHTML = '';
+  }
+}
+
+async function doCableStart() {
+  const f = cableForm();
+  if (!f.port_id) {
+    renderCableError({ status: 409, data: { detail: { code: 'CABLE_PORT_NOT_OFF', message: '请先选择一个已确认断电的端口。' } } });
+    return;
+  }
+  const btn = $('#cableStartBtn');
+  btn.disabled = true;
+  try {
+    await postJSON('/api/cable/test', f);
+    $('#cableVerdict').innerHTML = '';
+    await refresh();
+  } catch (err) {
+    renderCableError(err);
+    await refresh();
+  }
+}
+
+async function doCableStop() {
+  const btn = $('#cableStopBtn');
+  btn.disabled = true;
+  try {
+    await postJSON('/api/cable/stop', {});
+    await refresh();
+  } catch (err) {
+    renderCableError(err);
+  }
+}
+
+$('#cableStartBtn').addEventListener('click', doCableStart);
+$('#cableStopBtn').addEventListener('click', doCableStop);
 
 $('#logClearBtn').addEventListener('click', () => {
   logClearMark = snap ? Math.max(...snap.logs.map((l) => l.id)) : 0;

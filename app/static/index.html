@@ -13,7 +13,8 @@
       <div class="brand-text">
         <h1>接入交换机更换电源 · PoE 负载核验演练台</h1>
         <p>场景：POE-SW-24P-G2 的 <b>PSU1 故障待更换</b>，网管须确认剩余电源 <b>PSU2</b> 能带得动其余 PoE 设备。
-           按端口<b>协商功率</b>核算；门禁等关键端口禁断；核算不通过则退回并保持原供电；断电失败自动回滚，恢复后方可重试。</p>
+           按端口<b>协商功率</b>核算；门禁等关键端口禁断；核算不通过则退回并保持原供电；断电失败自动回滚，恢复后方可重试。
+           确认断电的端口还能做 <b>TDR 网线测试</b>：四对线逐对回报正常/开路/短路与回波 RTT，按传播速度定位故障距离。</p>
       </div>
     </div>
     <div class="top-status">
@@ -118,6 +119,55 @@
         </div>
       </div>
 
+      <div class="card" id="cableCard">
+        <h2>网线测试（TDR 仿真）<span class="live-pill">断电后作业</span></h2>
+        <p class="hint">所选端口<b>全部确认断电</b>后，可挑一个已确认断电的端口测网线：
+          四对线在<b>同一次连续断电</b>中逐对回报状态与故障回波往返时间（RTT），
+          按样例给定传播速度 <code>v=1.95×10⁸ m/s</code> 计算故障距离 <code>d=v×RTT/2</code>。
+          <b>全机同一时间只测一个端口</b>；提前停测标记为中止、不出报告。</p>
+        <div class="cable-form">
+          <label class="field">
+            <span class="field-label">受测端口（仅列出已确认断电的端口）</span>
+            <select id="cablePort"><option value="">暂无已确认断电的端口</option></select>
+          </label>
+          <label class="field">
+            <span class="field-label">回读延迟（秒/对线，可调）</span>
+            <input id="cableDelay" type="number" min="0" max="10" step="0.1" value="0.4">
+          </label>
+          <label class="field">
+            <span class="field-label">测线场景</span>
+            <select id="cableScenario">
+              <option value="auto">auto · 随机故障（演示用）</option>
+              <option value="normal">normal · 四对全部正常</option>
+              <option value="open">open · 指定一对开路</option>
+              <option value="short">short · 指定一对短路</option>
+            </select>
+          </label>
+          <label class="field">
+            <span class="field-label">故障线对（open/short 时生效）</span>
+            <select id="cableFaultPair">
+              <option value="">随机选一对</option>
+              <option value="1">第 1 对 · 引脚 1/2</option>
+              <option value="2">第 2 对 · 引脚 3/6</option>
+              <option value="3">第 3 对 · 引脚 4/5</option>
+              <option value="4">第 4 对 · 引脚 7/8</option>
+            </select>
+          </label>
+          <label class="field field-wide">
+            <span class="field-label">故障距离（米，可空；空则随机且不超过该口线缆长度）</span>
+            <input id="cableFaultDist" type="number" min="0" step="0.1" placeholder="留空 = 随机故障点">
+          </label>
+        </div>
+        <div class="row-actions">
+          <button type="button" class="btn btn-mini btn-primary" id="cableStartBtn">开始测线（四对）</button>
+          <button type="button" class="btn btn-mini btn-danger" id="cableStopBtn" disabled>提前停测（标记中止）</button>
+        </div>
+        <div id="cableVerdict" class="verdict" aria-live="polite"></div>
+        <div id="cableProgress" class="cable-progress"></div>
+        <div id="cableReport" class="cable-report"></div>
+        <div id="cableLatest" class="cable-latest"></div>
+      </div>
+
       <div class="card">
         <h2>端口实际供电状态 <span class="live-pill"><i class="live-dot"></i>实时</span></h2>
         <div class="status-grid" id="statusGrid"></div>
@@ -141,6 +191,10 @@
           <li>方案通过后，所选端口按各自模拟延迟陆续断电；所有所选端口都出现“已确认断电”后，才提示“可以拆卸 PSU1”。</li>
           <li>若某端口断电失败，系统回滚本次全部操作：已断电端口恢复供电，延迟较晚才断电的端口同样恢复；回滚完成前“执行断电/重试”被服务端拒绝（HTTP 409）。</li>
           <li>回滚完成（阶段 restored）后才可再次执行；把故障注入改为“无故障”即可走通成功路径。</li>
+          <li>全部所选端口确认断电后可做<b>网线测试（TDR 仿真）</b>：只能挑已确认断电的端口，全机同一时间只测一个端口；四对线在同一次连续断电中按序测完才出报告。</li>
+          <li>逐对标明<b>正常 / 开路 / 短路</b>并回报故障回波 RTT；故障距离按样例传播速度 <code>d = v × RTT / 2</code> 计算（v=1.95×10⁸ m/s）。</li>
+          <li>提前停测标记为<b>中止</b>，四对未测完不出报告，受测端口保持断电；受测口复电后仍可查询最近一笔测线的报告或中止状态。</li>
+          <li>测线期间点“重置演练”：其他端口照常复电，受测端口须等测线作业结束才复电（阶段 resetting）；重置期间新的测线请求一律退回。</li>
         </ol>
       </details>
     </section>

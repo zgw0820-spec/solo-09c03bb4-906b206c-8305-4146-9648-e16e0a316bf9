@@ -1,4 +1,4 @@
-== PoE 换电源演练台自测  target=http://127.0.0.1:8000  time=2026-12-03 01:23:45 ==
+== PoE 换电源演练台自测  target=http://127.0.0.1:8017  time=2026-12-03 11:07:57 ==
 [PASS] 健康检查 /api/health
 [PASS] GET / 返回 200 — status=200
 [PASS] 首页含关键中文文案 — 标题/预算/门禁/按钮/部署说明
@@ -22,14 +22,36 @@
 [PASS] 故障演练已启动 — status=200
 [PASS] 断电进行中再次执行被 409 锁定 — status=409
 [PASS] 失败后到达 restored（回滚完成）
-[PASS] 记录了 Gi1/0/5 超时失败 — [{'port_id': 'Gi1/0/5', 'name': '办公区无线 AP', 'mode': 'timeout', 'detail': '断电确认超时无响应（模拟失败）', 'at': 1796261025.3675563}]
+[PASS] 记录了 Gi1/0/5 超时失败 — [{'port_id': 'Gi1/0/5', 'name': '办公区无线 AP', 'mode': 'timeout', 'detail': '断电确认超时无响应（模拟失败）', 'at': 1796296077.3042111}]
 [PASS] 回滚后 Gi1/0/3 实际供电 — status=powered msg=供电正常（回滚恢复完成）
 [PASS] 回滚后 Gi1/0/4 实际供电 — status=powered msg=供电正常（回滚恢复完成）
 [PASS] 回滚后 Gi1/0/5 实际供电 — status=powered msg=断电未生效，回滚后确认供电正常
 [PASS] 回滚后实际负载回到 82.25W — active=82.25
 [PASS] 日志包含整体回滚与恢复完成
 [PASS] 恢复后重试请求被接受 — status=200
-[PASS] 重试走通：三端口全部 off 并到达 ready_remove — ['Gi1/0/4', 'Gi1/0/5', 'Gi1/0/3']
+[PASS] 重试走通：三端口全部 off 并到达 ready_remove — ['Gi1/0/5', 'Gi1/0/4', 'Gi1/0/3']
 [PASS] 指令被拒型失败同样触发回滚恢复
+[PASS] 带电端口测线被 409 退回 — status=409
+[PASS] 未知端口测线返回 400
+[PASS] 两断电口就绪可测线
+[PASS] 第一笔测线已启动 — status=200
+[PASS] 测线进行中第二个端口请求被 409 锁定 — status=409
+[PASS] 测线中重置进入 resetting
+[PASS] 重置后其他端口立即复电、受测口保持断电（testing） — p3=testing p4=powered
+[PASS] 重置期间新测线请求退回
+[PASS] 测线作业结束后受测口自动复电、全部 powered
+[PASS] 复电后最近一笔测线仍可查询
+[PASS] 停测请求被接受
+[PASS] 提前停测标记中止且不出报告
+[PASS] 中止后受测口保持断电
+[PASS] 无进行中测线时停测返回 409
+[PASS] 中止后可重新发起测线
+[PASS] 四对线全部测完且均为正常
+[PASS] 正常线对 RTT=2L/v 且距离列留空 — expect_rtt=0.3949
+[PASS] 报告含 normal_count=4 且无故障
+[PASS] 开路故障：状态/RTT/距离公式一致（18m） — rtt=0.1846 dist=18.0
+[PASS] 短路故障：状态/RTT/距离公式一致（18m） — rtt=0.1846 dist=18.0
+[PASS] 超线长故障距离被截断到线缆长度 38.5m — 38.5
+[PASS] 首页含网线测试卡片与传播速度文案
 
-== 自测结果：32 通过 / 0 失败 ==
+== 自测结果：54 通过 / 0 失败 ==

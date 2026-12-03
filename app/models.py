@@ -34,3 +34,32 @@ class ExecuteIn(ValidateIn):
         if self.delay_max < self.delay_min:
             raise ValueError("断电延迟上限不能小于下限")
         return self
+
+
+class CableTestIn(BaseModel):
+    """网线测试（TDR 仿真）入参。
+
+    仅允许对已确认断电（off / testing）的端口发起；同一时刻全机只测一个端口；
+    四对线（pair 1..4）在同一次连续断电中按序测完，每对之间等待可配置的回读延迟。
+    """
+
+    port_id: str = Field(..., min_length=1, description="受测端口 ID（必须已确认断电）")
+    readback_delay: float = Field(
+        0.4, ge=0, le=10, description="每对线故障回波的模拟回读延迟（秒），可在线调整"
+    )
+    scenario: Literal["auto", "normal", "open", "short"] = Field(
+        "auto", description="测线场景：auto 随机故障 / normal 全正常 / open 指定开路 / short 指定短路"
+    )
+    fault_pair: Optional[Literal["1", "2", "3", "4"]] = Field(
+        None, description="open/short 场景下指定的故障线对（1-4）；空则由样例交换机随机选一对"
+    )
+    fault_distance_m: Optional[float] = Field(
+        None, ge=0, le=100000, description="指定故障点离交换机的距离（米）；空则随机，且不超过线缆长度"
+    )
+
+    @field_validator("port_id", "fault_pair", mode="before")
+    @classmethod
+    def _empty_string_to_none(cls, value):
+        if value is None or value == "":
+            return None
+        return str(value)
